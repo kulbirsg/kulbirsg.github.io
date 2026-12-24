@@ -1,0 +1,60 @@
+name: Check and publish the website
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 1. Check every page
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Home page and preview image must exist
+        run: |
+          test -f site/index.html
+          test -f site/og-image.png
+      - name: Every page must be complete and have a title
+        run: |
+          for f in $(find site -name '*.html'); do
+            echo "Checking $f"
+            grep -q '</html>' "$f" || { echo "$f is cut off (no closing html tag)"; exit 1; }
+            grep -q '<title>' "$f" || { echo "$f has no title"; exit 1; }
+          done
+      - name: Home page must keep its link-preview tags
+        run: |
+          grep -q 'property="og:image"' site/index.html
+          grep -q 'property="og:title"' site/index.html
+      - name: Private interview material must never be published
+        run: |
+          if grep -rq 'cases_full' site/; then echo "Private file reference found"; exit 1; fi
+          if find site -name '*cases_full*' | grep -q .; then echo "Private file found in site folder"; exit 1; fi
+      - name: No single page may be unreasonably large
+        run: |
+          for f in $(find site -name '*.html'); do
+            size=$(wc -c < "$f"); echo "$f is $size bytes"
+            test "$size" -lt 2000000
+          done
+
+  deploy:
+    name: 2. Publish to kulbirghumman.com
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sign in to AWS with the website-only deploy key
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Copy the site folder to S3
+        run: aws s3 sync site/ "s3://${{ vars.S3_BUCKET }}" --delete --cache-control "public,max-age=300"
+      - name: Refresh CloudFront so visitors get the new version
+        run: aws cloudfront create-invalidation --distribution-id "${{ vars.CF_DISTRIBUTION_ID }}" --paths "/*"
